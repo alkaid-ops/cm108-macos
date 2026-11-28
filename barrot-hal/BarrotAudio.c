@@ -136,6 +136,9 @@ typedef struct Driver {
     atomic_ullong dups;
     atomic_ullong zeroFrames;
     atomic_ullong usbGaps;
+    UInt32 zeroRun;
+    atomic_uint maxZeroRun;
+    atomic_ullong zeroRuns;
 
     atomic_bool usbPresent;
     atomic_bool streaming;
@@ -406,7 +409,15 @@ static void bitstreamPush(Driver *d, const int16_t *src, UInt32 frames) {
         int16_t r = src[i * kChannels + 1];
         d->bitstreamRing[idx * kChannels] = l;
         d->bitstreamRing[idx * kChannels + 1] = r;
-        if (l == 0 && r == 0) zeros++;
+        if (l == 0 && r == 0) {
+            zeros++;
+            d->zeroRun++;
+            UInt32 mx = atomic_load(&d->maxZeroRun);
+            if (d->zeroRun > mx) atomic_store(&d->maxZeroRun, d->zeroRun);
+            if (d->zeroRun == 128) atomic_fetch_add(&d->zeroRuns, 1);
+        } else {
+            d->zeroRun = 0;
+        }
     }
     if (zeros) atomic_fetch_add(&d->zeroFrames, zeros);
     atomic_store_explicit(&d->bitstreamHead, head + n, memory_order_release);
@@ -671,6 +682,9 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
         atomic_store(&d->dups, 0);
         atomic_store(&d->zeroFrames, 0);
         atomic_store(&d->usbGaps, 0);
+        d->zeroRun = 0;
+        atomic_store(&d->maxZeroRun, 0);
+        atomic_store(&d->zeroRuns, 0);
         atomic_store(&d->startHost, mach_absolute_time());
         atomic_fetch_add(&d->seed, 1);
         atomic_store(&d->running, true);
@@ -711,9 +725,11 @@ static OSStatus StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevi
            (unsigned long long)atomic_load(isBitstream(d) ? &d->bitstreamHead : &d->head),
            (unsigned)atomic_load(&d->ioFrameSize));
     if (isBitstream(d))
-        halLog("bitstream diag zeros=%llu gaps=%llu",
+        halLog("bitstream diag zeros=%llu gaps=%llu zruns=%llu zmax=%u",
                (unsigned long long)atomic_load(&d->zeroFrames),
-               (unsigned long long)atomic_load(&d->usbGaps));
+               (unsigned long long)atomic_load(&d->usbGaps),
+               (unsigned long long)atomic_load(&d->zeroRuns),
+               (unsigned)atomic_load(&d->maxZeroRun));
     (void)inClientID;
     pthread_mutex_lock(&d->lifecycleLock);
     if (d->ioClients > 0) d->ioClients--;
@@ -875,6 +891,9 @@ void *Ranhe_CreatePlugin(CFAllocatorRef allocator, CFUUIDRef typeID) {
     atomic_init(&d->dups, 0);
     atomic_init(&d->zeroFrames, 0);
     atomic_init(&d->usbGaps, 0);
+    d->zeroRun = 0;
+    atomic_init(&d->maxZeroRun, 0);
+    atomic_init(&d->zeroRuns, 0);
     atomic_init(&d->startHost, 0);
     atomic_init(&d->seed, 1);
     atomic_init(&d->usbPresent, false);
@@ -1100,6 +1119,7 @@ static void usbDrainSlots(XferSlot *slots) {
 }
 
 static void usbRunStream(Driver *d, UsbContext *ctx, XferSlot *slots) {
+    if (!ctx->itf || !ctx->dev) return;
     atomic_store(&d->streaming, true);
     notifyProperty(d, kDeviceID, kAudioDevicePropertyDeviceIsRunning,
                    kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain);
@@ -1270,10 +1290,13 @@ static void *usbThread(void *arg) {
         XferSlot slots[kSlots];
         memset(&ctx, 0, sizeof(ctx));
         memset(slots, 0, sizeof(slots));
-        if (!usbStartStream(d, &ctx, slots)) {
+        int started = usbStartStream(d, &ctx, slots);
+        if (started != 1) {
+            /* -1/-2/-3 mean the context is closed or never opened. The old
+             * `!started` test only caught 0 and then ran the stream loop
+             * with a NULL interface, crashing coreaudiod in usbRunStream. */
             usbFreeSlots(slots);
-            /* Don't hammer alt-setting switches on a flaky link: back off up
-             * to 2 s so the firmware/hub can recover between attempts. */
+            usbClose(&ctx);
             usleep(backoffMs * 1000);
             if (backoffMs < 2000) backoffMs *= 2;
             if (!atomic_load(&d->running)) break;
