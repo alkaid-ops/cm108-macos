@@ -134,6 +134,8 @@ typedef struct Driver {
     atomic_ullong overruns;
     atomic_ullong drops;
     atomic_ullong dups;
+    atomic_ullong zeroFrames;
+    atomic_ullong usbGaps;
 
     atomic_bool usbPresent;
     atomic_bool streaming;
@@ -397,11 +399,16 @@ static void bitstreamPush(Driver *d, const int16_t *src, UInt32 frames) {
     UInt64 freeFrames = kRingFrames - used;
     UInt32 n = frames < freeFrames ? frames : (UInt32)freeFrames;
     if (n < frames) atomic_fetch_add(&d->overruns, frames - n);
+    UInt64 zeros = 0;
     for (UInt32 i = 0; i < n; i++) {
         UInt64 idx = (head + i) & kRingMask;
-        d->bitstreamRing[idx * kChannels] = src[i * kChannels];
-        d->bitstreamRing[idx * kChannels + 1] = src[i * kChannels + 1];
+        int16_t l = src[i * kChannels];
+        int16_t r = src[i * kChannels + 1];
+        d->bitstreamRing[idx * kChannels] = l;
+        d->bitstreamRing[idx * kChannels + 1] = r;
+        if (l == 0 && r == 0) zeros++;
     }
+    if (zeros) atomic_fetch_add(&d->zeroFrames, zeros);
     atomic_store_explicit(&d->bitstreamHead, head + n, memory_order_release);
 }
 
@@ -662,6 +669,8 @@ static OSStatus StartIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDev
         atomic_store(&d->overruns, 0);
         atomic_store(&d->drops, 0);
         atomic_store(&d->dups, 0);
+        atomic_store(&d->zeroFrames, 0);
+        atomic_store(&d->usbGaps, 0);
         atomic_store(&d->startHost, mach_absolute_time());
         atomic_fetch_add(&d->seed, 1);
         atomic_store(&d->running, true);
@@ -701,6 +710,10 @@ static OSStatus StopIO(AudioServerPlugInDriverRef inDriver, AudioObjectID inDevi
            (unsigned long long)(isBitstream(d) ? bitstreamLevel(d) : ringLevel(d)),
            (unsigned long long)atomic_load(isBitstream(d) ? &d->bitstreamHead : &d->head),
            (unsigned)atomic_load(&d->ioFrameSize));
+    if (isBitstream(d))
+        halLog("bitstream diag zeros=%llu gaps=%llu",
+               (unsigned long long)atomic_load(&d->zeroFrames),
+               (unsigned long long)atomic_load(&d->usbGaps));
     (void)inClientID;
     pthread_mutex_lock(&d->lifecycleLock);
     if (d->ioClients > 0) d->ioClients--;
@@ -860,6 +873,8 @@ void *Ranhe_CreatePlugin(CFAllocatorRef allocator, CFUUIDRef typeID) {
     atomic_init(&d->overruns, 0);
     atomic_init(&d->drops, 0);
     atomic_init(&d->dups, 0);
+    atomic_init(&d->zeroFrames, 0);
+    atomic_init(&d->usbGaps, 0);
     atomic_init(&d->startHost, 0);
     atomic_init(&d->seed, 1);
     atomic_init(&d->usbPresent, false);
@@ -1151,8 +1166,10 @@ static void usbRunStream(Driver *d, UsbContext *ctx, XferSlot *slots) {
         (*ctx->itf)->GetBusFrameNumber(ctx->itf, &cur, &at);
         if (nextStart == 0)
             nextStart = cur + (isBitstream(d) ? 16 : 4);
-        else if (nextStart < cur + 2)
+        else if (nextStart < cur + 2) {
+            if (lastEnd != 0) atomic_fetch_add(&d->usbGaps, 1);
             nextStart = cur + (isBitstream(d) ? 16 : 4);
+        }
         if (isBitstream(d))
             nextStart = (nextStart + kBitstreamMicroframes - 1) &
                         ~(UInt64)(kBitstreamMicroframes - 1);
