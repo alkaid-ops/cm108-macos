@@ -1151,18 +1151,23 @@ static void usbRunStream(Driver *d, UsbContext *ctx, XferSlot *slots) {
     UInt64 prefillStart = mach_absolute_time();
     UInt64 prefillDeadline = prefillStart +
         nanosToHostTicks(isBitstream(d) ? 700000000ULL : 80000000ULL);
+    bool ioKnown = !isBitstream(d);
     while (atomic_load(&d->running)) {
         if (isBitstream(d)) {
             UInt32 io = atomic_load(&d->ioFrameSize);
-            if (io >= 512 && io <= 8192) {
+            if (io >= 1024 && io <= 8192) {
                 levelTarget = (UInt64)io * 16;
                 levelHigh = (UInt64)io * 20;
                 levelLow = (UInt64)io * 8;
+                ioKnown = true;
             }
         }
         UInt64 filled = isBitstream(d) ? bitstreamLevel(d) : ringLevel(d);
         UInt64 want = isBitstream(d) ? levelTarget : levelHigh;
-        if (filled >= want || mach_absolute_time() >= prefillDeadline) break;
+        /* Until the first callback tells us the real buffer size, the
+         * 512-frame fallback target (8192) is not the 512 ms target. */
+        if ((ioKnown && filled >= want) || mach_absolute_time() >= prefillDeadline)
+            break;
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.002, false);
     }
     halLog("prefill bitstream=%d frames=%llu wait_ms=%.1f", isBitstream(d) ? 1 : 0,
