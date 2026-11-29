@@ -250,6 +250,7 @@ static OSStatus EndIOOperation(AudioServerPlugInDriverRef inDriver,
 static void *usbThread(void *arg);
 static void *presenceThread(void *arg);
 static void setUsbPresent(Driver *d, bool present);
+static int usbRegistryPresent(void);
 static void notifyProperty(Driver *d, AudioObjectID obj,
                            AudioObjectPropertySelector sel,
                            AudioObjectPropertyScope scope,
@@ -928,6 +929,9 @@ void *Ranhe_CreatePlugin(CFAllocatorRef allocator, CFUUIDRef typeID) {
         return NULL;
     }
     pthread_mutex_init(&d->lifecycleLock, NULL);
+    /* Seed the presence state before the host's first property query so
+     * IsHidden is correct from the start. */
+    atomic_store(&d->usbPresent, usbRegistryPresent() != 0);
     pthread_t pres;
     if (pthread_create(&pres, NULL, presenceThread, d) == 0)
         pthread_detach(pres);
@@ -1777,8 +1781,9 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef inDriver,
                 ? d->bsBufferFrames : d->bufferFrames;
             break;
         case kAudioDevicePropertyIsHidden:
-            /* Do not expose a phantom output device while the dongle is gone. */
-            *(UInt32 *)outData = 0;   /* always visible: hiding kept it out of Control Center */
+            /* Hide the phantom device while the dongle is absent; the presence
+             * thread un-hides it (with a notification) as soon as it returns. */
+            *(UInt32 *)outData = atomic_load(&d->usbPresent) ? 0 : 1;
             break;
         case kAudioDevicePropertyVolumeScalar:
             *(Float32 *)outData = atomic_load(&d->volume);
